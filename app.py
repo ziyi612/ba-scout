@@ -7,9 +7,11 @@ from pathlib import Path
 # These are set before importing application modules and before any file writes.
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
-os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-os.environ["TEMP"] = os.environ["TMP"] = str(ROOT / 'tmp')
-os.environ["PYTHONPYCACHEPREFIX"] = str(ROOT / 'tmp' / 'pycache')
+STEAM_LAUNCH = sys.argv[1:2] == ["--steam-launch"]
+if not STEAM_LAUNCH:
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    os.environ["TEMP"] = os.environ["TMP"] = str(ROOT / 'tmp')
+    os.environ["PYTHONPYCACHEPREFIX"] = str(ROOT / 'tmp' / 'pycache')
 
 
 def main():
@@ -18,6 +20,7 @@ def main():
     import logging
     from logging.handlers import RotatingFileHandler
     from ba_scout import __version__
+    from ba_scout.game_launch import SILENT_START
     from ba_scout.settings import prepare_runtime_paths, f_path, read_path, load_settings
     prepare_runtime_paths()
 
@@ -29,6 +32,7 @@ def main():
     parser.add_argument('--runtime-check', action='store_true', help='生成运行环境检查，不读取游戏或查询玩家')
     parser.add_argument('--check-network', action='store_true', help='运行环境检查时验证公开网站 HTTPS 连接')
     parser.add_argument('--check-ocr-image', help='运行环境检查时只读指定 PNG，检查内置姓名识别组件')
+    parser.add_argument(SILENT_START, action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     state = ROOT / "data"
     state.mkdir(exist_ok=True)
@@ -79,8 +83,9 @@ def main():
         return
     instance = SingleInstance()
     if instance.already_running:
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(None, "分享版已经在运行。\nCtrl+Alt+B 展开／收起\nCtrl+Alt+M 切换鼠标交互", "断箭战前情报", 0x40)
+        if not args.silent_if_running:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, "分享版已经在运行。\nCtrl+Alt+B 展开／收起\nCtrl+Alt+M 切换鼠标交互", "断箭战前情报", 0x40)
         instance.close()
         return
     try:
@@ -109,6 +114,11 @@ def main():
 
 if __name__ == "__main__":
     try:
+        if STEAM_LAUNCH:
+            from ba_scout.game_launch import launch_steam_game
+            if not getattr(sys, "frozen", False):
+                raise ValueError("Steam 联动需要运行便携版 BA-Scout.exe。")
+            raise SystemExit(launch_steam_game(sys.argv[2:], Path(sys.executable)))
         main()
     except Exception:
         import traceback

@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 
+from .clock_log import ClockLog
+
 
 @dataclass(frozen=True)
 class Roster:
@@ -48,8 +50,9 @@ def _key(roster: Roster) -> tuple:
 
 
 class _RosterParser:
-    def __init__(self, log_path: str = "") -> None:
+    def __init__(self, log_path: str = "", clock: ClockLog | None = None) -> None:
         self.log_path = log_path
+        self.clock = clock
         self.partial = ""
         self.timestamp = ""
         self.pending_fight: str | None = None
@@ -88,6 +91,15 @@ class _RosterParser:
                 "log_timestamp": self.timestamp if timestamp is None else timestamp,
                 "log_path": self.log_path, "detected_at": _now()}
 
+    def clock_event(self, *, startup: bool = False) -> dict:
+        clock = self.clock
+        assert clock is not None
+        event = self._event("clock", clock.phase, clock.fight_id, clock.timestamp)
+        event["start_at"] = clock.start_at
+        if startup:
+            event["startup"] = True
+        return event
+
     def _lifecycle(self, phase: str, fight_id: str | None = None) -> None:
         if (phase, fight_id) == (self.phase, self.context_fight):
             return
@@ -108,6 +120,8 @@ class _RosterParser:
             event = self._event("roster", "roster", roster.fight_id, roster.log_timestamp)
             event.update(roster=roster, startup=True)
             output.append(event)
+        if self.clock is not None:
+            output.append(self.clock_event(startup=True))
         return output
 
     def _finish(self) -> Roster | None:
@@ -134,6 +148,9 @@ class _RosterParser:
     def _line(self, line: str) -> list[Roster]:
         found: list[Roster] = []
         line = line.rstrip("\r")
+        timestamp = _TIMESTAMP.fullmatch(line)
+        if self.clock is not None and self.clock.consume(line, timestamp[1] if timestamp else None):
+            self._events.append(self.clock_event())
         if self.players is not None:
             match = _PLAYER.fullmatch(line)
             if match:
@@ -156,7 +173,6 @@ class _RosterParser:
                 event["roster"] = roster
                 self._events.append(event)
 
-        timestamp = _TIMESTAMP.fullmatch(line)
         if timestamp:
             self.timestamp = timestamp[1]
             return found
@@ -312,12 +328,14 @@ class LogWatcher:
 
     ``poll_events`` exposes ordered lifecycle/roster events. On startup, only
     the latest file's final state and still-active complete roster are restored.
+    With ``track_clock=True``, clock snapshots share the event stream.
     The legacy ``poll`` API continues to skip existing bytes by default and
     suppress reconnect duplicates. No game log is ever written.
     """
 
-    def __init__(self, log_dir: str, include_existing: bool = False) -> None:
+    def __init__(self, log_dir: str, include_existing: bool = False, *, track_clock: bool = False) -> None:
         self.log_dir = Path(log_dir)
+        self._track_clock = track_clock
         if not self.log_dir.is_dir():
             raise NotADirectoryError(str(self.log_dir))
         self._path: Path | None = None
@@ -338,7 +356,9 @@ class LogWatcher:
         self._offset = 0
         self._anchor = b""
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._parser = _RosterParser(str(path))
+        previous_clock = self._parser.clock
+        known = previous_clock.known if previous_clock is not None else None
+        self._parser = _RosterParser(str(path), ClockLog(known) if self._track_clock else None)
         with path.open("rb") as handle:
             stat = path.stat()
             self._identity = (stat.st_dev, stat.st_ino)
@@ -382,8 +402,11 @@ class LogWatcher:
             # A file created/replaced before the first poll supersedes the
             # constructor's startup snapshot; never surface that older session.
             output = []
+            previous_clock = self._parser.clock
             self._select(path)
             output.append(self._parser._event("lifecycle", "session", None))
+            if previous_clock is not None and previous_clock.phase != "idle":
+                output.append(self._parser.clock_event())
             self._context_invalidated = True
         with path.open("rb") as handle:
             handle.seek(self._offset)
@@ -395,6 +418,9 @@ class LogWatcher:
             return output
         found = self._parser.feed_events(self._decoder.decode(data))
         for event in found:
+            if event["type"] == "clock":
+                output.append(event)
+                continue
             if event["type"] == "lifecycle":
                 self._context_invalidated = True
                 output.append(event)

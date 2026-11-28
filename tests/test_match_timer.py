@@ -1,6 +1,7 @@
+from types import SimpleNamespace
 import unittest
 
-from ba_scout.match_timer import MatchTimer, format_elapsed, parse_reminder
+from ba_scout.match_timer import MatchTimerWindow, format_elapsed, parse_elapsed, parse_reminder
 
 
 class MatchTimerTests(unittest.TestCase):
@@ -13,22 +14,21 @@ class MatchTimerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_reminder(invalid)
 
-    def test_reminder_fires_once_even_after_tick_delay(self):
-        timer = MatchTimer(100.5, 30)
-        self.assertEqual(timer.tick(129.99), (29, False))
-        self.assertEqual(timer.tick(135.0), (34, True))
-        self.assertEqual(timer.tick(135.1), (34, False))
+    def test_calibration_accepts_zero_and_requires_a_valid_time(self):
+        self.assertEqual(parse_elapsed("0:00"), 0)
+        self.assertEqual(parse_elapsed(" 2：30 "), 150)
+        for invalid in ("", "1:60", "-1:01", "2:3", "90"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    parse_elapsed(invalid)
 
-    def test_next_run_rearms_reminder(self):
-        timer = MatchTimer(100, 30)
-        self.assertEqual(timer.tick(130), (30, True))
-        timer = MatchTimer()
-        self.assertEqual(timer.tick(170), (0, False))
-        timer = MatchTimer(170, 30)
-        self.assertEqual(timer.tick(200), (30, True))
-        self.assertEqual(timer.tick(201), (31, False))
+    def test_reconnect_labels_distinguish_running_clock_and_missing_start(self):
+        reading = SimpleNamespace(phase="reconnecting", elapsed=None, remaining=None, calibrated=False)
+        self.assertEqual(MatchTimerWindow._phase_label(reading), "重连中 · 开局时间待校准")
+        reading.elapsed = 150
+        self.assertEqual(MatchTimerWindow._phase_label(reading), "重连中 · 继续计时")
+        reading.elapsed, reading.remaining = None, 24
+        self.assertEqual(MatchTimerWindow._phase_label(reading), "重连中 · 预计距开局")
 
-    def test_elapsed_without_a_reminder(self):
-        timer = MatchTimer(30)
-        self.assertEqual(timer.tick(6321), (6291, False))
+    def test_formatting_keeps_minutes_above_one_hour(self):
         self.assertEqual(format_elapsed(6291), "104:51")

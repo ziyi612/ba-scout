@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import logging
 import re
+import sys
 import time
 import tkinter as tk
 from dataclasses import asdict
@@ -19,7 +20,9 @@ from .engine import ScanController
 from .encounter_tracker import EncounterTracker, encounter_label
 from .player_cards import PlayerCards
 from .labels import short_combo, combo_country
-from .match_timer import MatchTimerWindow
+from .game_launch import steam_launch_options
+from .match_clock import MatchClock
+from .match_timer import MatchTimerWindow, format_elapsed
 from .update_panel import UpdatePanel
 from .metrics import profile_metrics, tied_top_count
 from .provider import fetch_player, profile_history
@@ -193,6 +196,9 @@ class ScoutWindow:
         self.prep_initial_report_written = False
         self.prep_dialog = None
         self.match_timer = None
+        clock_path = None if args.self_test or args.replay_log else ROOT / "data/match-clock.json"
+        self.match_clock = MatchClock(clock_path)
+        self.match_clock_reading = self.match_clock.tick()
         self.is_replay = False
         self.selected_id = None
         self.last_log_error = None
@@ -207,7 +213,7 @@ class ScoutWindow:
         self.recon = BattleRecon(str(ROOT / ("work/ui-scouting-cache-v06" if args.self_test else "data/scouting-matches")),
                                  self.fake_match if args.self_test else (lambda match_id, timeout: self.request_gate.run(fetch_match, str(match_id), timeout=timeout, background=True)), concurrency=2)
         try:
-            self.watcher = LogWatcher(config["log_dir"], include_existing=False)
+            self.watcher = LogWatcher(config["log_dir"], include_existing=False, track_clock=True)
         except (OSError, ValueError) as exc:
             self.watcher = None
             self.last_log_error = str(exc)
@@ -227,6 +233,7 @@ class ScoutWindow:
             self.status.set("日志目录不可用，请按 Ctrl+Alt+M，然后到“更多 → 设置”修改目录。")
         self.root.after(60, self.tick)
         self.root.after(400, self.poll_log)
+        self.root.after(250, self.poll_match_clock)
         if args.replay_log:
             self.root.after(500, lambda: self.replay_path(args.replay_log))
         if args.self_test:
@@ -270,6 +277,11 @@ class ScoutWindow:
         self.fold_button.pack(side="right", padx=2)
         self.interact_button = self.button(self.bar, "", self.toggle_interact)
         self.interact_button.pack(side="right", padx=(3, 6))
+        self.clock_display = tk.StringVar(self.root)
+        self.clock_label = tk.Label(self.bar, textvariable=self.clock_display, bg=BAR, fg=ACCENT,
+                                    font=(FONT, -14, "bold"), cursor="hand2")
+        self.clock_label.pack(side="right", padx=(0, 8))
+        self.clock_label.bind("<Button-1>", lambda event: self.show_match_timer())
         self.compact_label.pack(side="left", fill="x", expand=True)
         for grip in (self.bar, insignia, self.brand, self.compact_label):
             grip.bind("<ButtonPress-1>", self.drag_start)
@@ -384,6 +396,8 @@ class ScoutWindow:
                                ("复制所选来源", self.copy_source), ("复制数据汇总", self.copy_summary),
                                ("对局计时", self.show_match_timer), ("软件更新", self.show_updates), ("设置", self.settings_dialog)):
             menu.add_command(label=label, command=command)
+        if getattr(sys, "frozen", False):
+            menu.add_command(label="复制 Steam 启动项", command=self.copy_steam_launch_options)
         self.more_button.configure(menu=menu)
         self.more_button.pack(side="right")
         self.prep_button = self.button(lower, "准备识别", self.open_prep_dialog, "quiet")
@@ -432,10 +446,37 @@ class ScoutWindow:
 
     def show_match_timer(self):
         if self.match_timer is None or not self.match_timer.winfo_exists():
-            self.match_timer = MatchTimerWindow(self.root)
+            self.match_timer = MatchTimerWindow(self.root, self.match_clock)
         else:
             self.match_timer.deiconify()
             self.match_timer.lift()
+        self.match_timer.render(self.match_clock_reading)
+
+    def poll_match_clock(self):
+        if self.closed:
+            return
+        reading = self.match_clock.tick()
+        if reading != self.match_clock_reading:
+            self.match_clock_reading = reading
+            label = ""
+            if reading.remaining is not None:
+                label = "距开局 " + format_elapsed(reading.remaining)
+            elif reading.elapsed is not None and reading.phase != "ended":
+                label = format_elapsed(reading.elapsed)
+            elif reading.phase in {"reconnecting", "playing"}:
+                label = "待校准"
+            self.clock_display.set(label)
+            self.clock_label.configure(fg=AMBER if reading.reminded else ACCENT)
+            if self.match_timer is not None and self.match_timer.winfo_exists():
+                self.match_timer.render(reading)
+        if reading.alarm_due:
+            self.root.bell()
+        self.root.after(250, self.poll_match_clock)
+
+    def copy_steam_launch_options(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(steam_launch_options(Path(sys.executable)))
+        self.status.set("启动项已复制。可粘贴到 Steam 的《断箭》属性 → 常规 → 启动选项。")
 
     def show_updates(self):
         self.updates.open()
@@ -1173,9 +1214,12 @@ class ScoutWindow:
                 if not Path(self.config["log_dir"]).is_dir():
                     raise FileNotFoundError("游戏日志目录不存在，请在设置中修改。")
                 if self.watcher is None:
-                    self.watcher = LogWatcher(self.config["log_dir"], include_existing=False)
+                    self.watcher = LogWatcher(self.config["log_dir"], include_existing=False, track_clock=True)
                 for event in self.watcher.poll_events():
-                    if event['type'] == 'lifecycle':
+                    if event['type'] == 'clock':
+                        if not getattr(self.args, 'replay_log', None):
+                            self.match_clock.observe(event)
+                    elif event['type'] == 'lifecycle':
                         self.handle_lifecycle(event)
                     elif event['type'] == 'roster':
                         if getattr(self, 'encounters', None):
@@ -1789,9 +1833,11 @@ class ScoutWindow:
                     if self.encounters:
                         self.encounters.close()
                     self.encounters = EncounterTracker(ROOT / "data/encounters.sqlite3", own_id, directory)
+                if str(directory) != self.config["log_dir"]:
+                    self.match_clock.observe({"phase": "idle"})
                 self.config.update(self_id=own_id, log_dir=str(directory), hotkey_toggle=toggle, hotkey_interact=interact,
                                    opening_window_seconds=window_seconds, opening_history_limit=history_limit)
-                self.watcher = LogWatcher(str(directory), include_existing=False)
+                self.watcher = LogWatcher(str(directory), include_existing=False, track_clock=True)
                 atomic_json(ROOT / "config.json", self.config)
                 self.set_passthrough(False)
                 self.table.heading("recent", text="最近1场出场" if self.analysis_mode == "recent" else "开局记录 · " + self.opening_window_label())
