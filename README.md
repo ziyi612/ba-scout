@@ -1,5 +1,7 @@
 # BA Scout · 断箭战前情报
 
+> 因《断箭》版本更新，BA Scout 将**无限期停止更新**。[查看停更公告](https://github.com/ziyi612/ba-scout/releases/tag/update-notice-2026-12-05)
+
 Windows 上的《Broken Arrow / 断箭》准备阶段情报悬浮窗。程序监听游戏日志，在准备界面读取逐步出现的玩家姓名，查询 BATrace 公开资料，并整理历史对局前 **20 秒 / 120 秒**的单位出场记录。
 
 [下载 Windows 便携版](https://github.com/ziyi612/ba-scout/releases/latest) · [中文使用说明](docs/USER_GUIDE.zh-CN.txt) · [验证范围](docs/VALIDATION.md) · [MIT 许可证](LICENSE)
